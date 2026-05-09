@@ -2,15 +2,17 @@
 
 ## Overview
 
-SwarmSRE is an AI-powered multi-agent incident response platform. When a production incident occurs, a swarm of specialized AI agents collaborates to triage, research, and propose fixes — with human approval before deployment.
+SwarmSRE is a **standalone, plug-and-play AI incident response service**. It connects to any existing application's observability stack (Prometheus, Grafana, ELK, CloudWatch, Datadog, etc.) and autonomously triages, investigates, and proposes fixes when incidents occur — with human approval before deployment.
+
+**Key principle:** The target application requires zero code changes. SwarmSRE is a sidecar/standalone service that watches through whatever observability tools are already in place.
 
 ---
 
 ## System Flow (End to End)
 
-1. Incident triggered (Prometheus/Grafana webhook or manual via dashboard)
-2. Event ingested through Azure Load Balancer → Azure Event Hubs
-3. Spring Boot service consumes the event asynchronously
+1. Target application emits logs/metrics/alerts through its existing observability stack
+2. SwarmSRE's **adapter layer** picks up incident signals (webhook, polling, or stream)
+3. Event normalized and queued in Azure Event Hubs
 4. AI Orchestrator initializes the agent swarm
 5. Agents (Triage → Researcher → Fix-IT) collaborate via LLM + tool calls
 6. Each agent step is broadcast to the frontend via WebSocket in real-time
@@ -21,23 +23,45 @@ SwarmSRE is an AI-powered multi-agent incident response platform. When a product
 
 ## Components
 
-### 1. Ingestion Layer
+### 1. Adapter Layer (Plug-and-Play Ingestion)
 
-| Component | Technology | Purpose |
-|-----------|-----------|---------|
-| Load Balancer | Azure Load Balancer | Route incoming incident webhooks |
-| Event Hub | Azure Event Hubs (Kafka protocol) | Async event queue; decouples ingestion from processing |
+The adapter layer is what makes SwarmSRE pluggable. Each adapter knows how to connect to a specific observability source and normalize events into a common internal format.
 
-**Inputs:** Prometheus/Grafana webhooks, manual triggers from dashboard (HTTP JSON)
-**Outputs:** Incident event payload delivered to consumers
+| Adapter | Source | Connection Method |
+|---------|--------|-------------------|
+| Prometheus/Grafana | Alert webhooks | Receives HTTP POST from Alertmanager/Grafana alert rules |
+| ELK Stack | Elasticsearch | Polls or uses Elasticsearch Watcher to detect anomalies |
+| AWS CloudWatch | CloudWatch Alarms | SNS → HTTP webhook or EventBridge subscription |
+| Datadog | Monitor alerts | Webhook integration from Datadog monitors |
+| Custom / Generic | Any system | Generic webhook endpoint accepting a standard JSON payload |
+
+**All adapters produce a unified `IncidentEvent`:**
+```
+{
+  "source": "prometheus",
+  "severity": "critical",
+  "service": "payment-service",
+  "summary": "High error rate detected (5xx > 10%)",
+  "timestamp": "...",
+  "metadata": { ... raw alert payload ... }
+}
+```
 
 ---
 
-### 2. Backend Orchestration (Spring Boot)
+### 2. Event Queue
 
 | Component | Technology | Purpose |
 |-----------|-----------|---------|
-| Event Listener | `@KafkaListener` (Spring Kafka) | Consume incident events from Event Hubs |
+| Event Hub | Azure Event Hubs (Kafka protocol) | Async queue between adapters and orchestrator; ensures no events are lost, enables replay |
+
+---
+
+### 3. Backend Orchestration (Spring Boot)
+
+| Component | Technology | Purpose |
+|-----------|-----------|---------|
+| Event Consumer | `@KafkaListener` (Spring Kafka) | Consume normalized incident events from Event Hubs |
 | AgentService | Spring Component | Receives incident payload, manages agent lifecycle and handoffs |
 | Spring AI Orchestrator | Spring AI (`ChatClient`) | Sends prompts + tool schemas to LLM, handles the tool-call loop |
 | Java Tool Beans | `@Bean @Description` methods | Executable tools the LLM can invoke: `fetchLogs`, `queryMetrics`, `searchDocs` |
@@ -45,19 +69,20 @@ SwarmSRE is an AI-powered multi-agent incident response platform. When a product
 
 **Key Flow:**
 ```
-consume(incidentPayload)
-  → AgentService.handleIncident(payload)
-    → chatClient.prompt().user("Analyze INC-001").call()
-      → LLM decides to use a tool (e.g., fetchLogs)
-        → Tool executes JDBC query against PostgreSQL
-          → Result appended to context, LLM drafts resolution
-            → broadcast(ChatResponse) via WebSocket
-              → Trigger next agent in swarm
+adapter receives alert
+  → normalize to IncidentEvent
+    → publish to Event Hub
+      → consumer picks up event
+        → AgentService.handleIncident(event)
+          → chatClient.prompt().user("Analyze INC-001").call()
+            → LLM invokes tools → gets data → drafts resolution
+              → broadcast via WebSocket
+                → trigger next agent
 ```
 
 ---
 
-### 3. AI Agent Swarm
+### 4. AI Agent Swarm
 
 | Agent | Role | Tools Available | Triggers Next |
 |-------|------|----------------|--------------|
@@ -72,36 +97,37 @@ consume(incidentPayload)
 
 ---
 
-### 4. Data & Memory Layer
+### 5. Data & Memory Layer
 
 | Component | Technology | Purpose |
 |-----------|-----------|---------|
-| System Logs | Azure PostgreSQL | Stores production logs (stack traces, error messages, metrics) — mock data for demo |
+| System Logs | Azure PostgreSQL | Stores fetched/cached logs from target systems |
 | Agent Memory | Azure Cosmos DB | Persists past incident context, agent decisions, and learnings |
 | Documentation Index | Azure AI Search | Indexes runbooks and docs for RAG retrieval |
 
 ---
 
-### 5. Frontend (Control Plane)
+### 6. Frontend (Control Plane)
 
 | Component | Technology | Purpose |
 |-----------|-----------|---------|
 | SRE Dashboard | Next.js / React | Main control plane — single page app |
-| System Health Panel | React component | Displays CPU, MEM, disk metrics in real-time |
+| System Health Panel | React component | Displays target app's CPU, MEM, disk metrics in real-time |
 | Live Logs Panel | React + WebSocket | Streaming log output from the incident |
 | Agent Swarm Graph | React (node visualization) | Visual representation of agents: Incident Center → Triage → Researcher → Fix-IT |
 | Proposed Fix Panel | React (diff view) | Shows the proposed code/config change as a diff |
 | Approve & Deploy | React + API call | Human-in-the-loop button — triggers PR creation or config deployment |
 | Status Bar | React + WebSocket | Real-time agent activity messages at the bottom |
+| Adapter Config UI | React | Configure which observability sources to connect (add Prometheus endpoint, Datadog API key, etc.) |
 
 ---
 
-### 6. External Integrations
+### 7. External Integrations
 
 | System | Integration Point | Purpose |
 |--------|-------------------|---------|
-| GitHub | REST API / Octokit | Target for auto-generated PRs and fixes |
-| Prometheus / Grafana | Webhooks | Source of incident alerts that trigger the system |
+| GitHub | REST API | Target for auto-generated PRs and fixes |
+| Target App's Observability | Adapters (see section 1) | Source of incident signals |
 
 ---
 
@@ -109,22 +135,116 @@ consume(incidentPayload)
 
 | Layer | Technologies |
 |-------|-------------|
+| Adapters | HTTP webhook receivers, REST clients, SDK integrations |
 | Backend | Java 17+, Spring Boot 3.x, Spring AI, Spring Kafka, Spring WebSocket |
 | AI | Azure AI Foundry (GPT-4o / DeepSeek), Azure AI Agents SDK, Azure AI Search |
 | Data | Azure PostgreSQL, Azure Cosmos DB |
 | Messaging | Azure Event Hubs (Kafka protocol) |
 | Frontend | Next.js, React, WebSocket (STOMP/SockJS) |
-| Integrations | GitHub API, Prometheus/Grafana webhooks |
+| Integrations | GitHub API |
 | Infrastructure | Azure Cloud |
+
+---
+
+## Architecture Decision: How to Split the Multi-Agent Swarm
+
+**This needs a team decision.** We're keeping multi-agent (it's the core identity of SwarmSRE), but *how* we split the agents matters a lot. There are three approaches:
+
+---
+
+### Option A: Split by Phase (current design)
+
+```
+Triage Agent → Researcher → Fix-IT Agent
+```
+
+Each agent handles one stage of incident response, sequential handoff.
+
+**Pros:**
+- Matches the original architecture diagrams
+- Clean narrative: classify → investigate → fix
+- Easy to visualize as a pipeline in the UI
+
+**Concerns:**
+- **Overlap:** Triage needs to look at logs to classify → Researcher also looks at logs. Duplicated work.
+- **Lossy handoffs:** Each handoff serializes context, nuance gets lost between agents.
+- **Backtracking:** If Fix-IT needs more info, can it go back? That requires complex routing logic.
+- **Real incident response is iterative, not a waterfall.** We're forcing a linear pipeline on a non-linear process.
+
+---
+
+### Option B: Split by Specialization (alternative)
+
+```
+          ┌→ Log Analyst Agent
+Orchestrator → Metrics Agent      → Orchestrator synthesizes → proposes fix
+          └→ Code Agent
+```
+
+Each agent owns a **data domain**, not a phase. An Orchestrator decides who to call and when.
+
+| Agent | Specialty | Distinct because |
+|-------|-----------|-----------------|
+| **Orchestrator** | Coordinates, synthesizes, decides next step | The "brain" — no tool access itself |
+| **Log Analyst** | Reads logs, stack traces, error patterns | Owns log data sources |
+| **Metrics Agent** | CPU, memory, latency, dashboard data | Owns metric data sources |
+| **Code Agent** | Searches codebase, reads source, generates fix/PR | Owns repo access |
+
+**Pros:**
+- No overlap — each agent owns a distinct data domain
+- Backtracking is natural — orchestrator just calls the same agent again
+- **Parallel execution** — Log Analyst and Metrics Agent can run simultaneously
+- UI graph is more dynamic (nodes lighting up in parallel, not just left-to-right)
+- Still genuinely multi-agent, still a "swarm"
+
+**Concerns:**
+- More complex coordination logic in the orchestrator
+- Orchestrator prompt becomes critical — it's making all routing decisions
+- More agents = more LLM calls = higher cost/latency per incident
+
+---
+
+### Option C: Single Agent, Multi-Agent UI
+
+One agent with all tools, prompted to work in phases. The frontend *visualizes* it as distinct stages based on which tools it's calling — so the UI still shows a swarm.
+
+**Pros:**
+- Simplest to build and debug
+- No handoff overhead or context loss
+- Agent naturally iterates
+
+**Cons:**
+- Not a real multi-agent system (matters for judging? technical credibility?)
+- Single prompt may get complex for long incidents
+- Doesn't leverage Azure AI Agents SDK multi-agent features
+
+---
+
+## Missing Pieces (Regardless of Agent Architecture)
+
+These are gaps in the current design that we need to discuss:
+
+- [ ] **Escalation path** — What happens when the agent can't figure it out? Need a "I'm stuck, paging a human" mechanism.
+- [ ] **Confidence scoring** — A shaky diagnosis shouldn't look the same as a confident one in the UI. Do we show a confidence %?
+- [ ] **Incident deduplication** — Two alerts from the same root cause shouldn't spawn two swarms. How do we detect duplicates?
+- [ ] **Rollback** — If the approved fix makes things worse, then what? Auto-revert? Alert?
 
 ---
 
 ## Open Questions / Decisions Needed
 
-- [ ] Which LLM model for each agent? (GPT-4o for all, or DeepSeek for cheaper/faster tasks like triage?)
-- [ ] How to handle agent failures or timeouts mid-swarm? (retry, skip, fallback?)
-- [ ] What mock data to seed in PostgreSQL for the hackathon demo?
+**Agent architecture:**
+- [ ] Multi-agent pipeline vs single agent with phases vs hybrid? (see discussion above)
+- [ ] If multi-agent: sequential only, or can agents run in parallel?
+- [ ] Which LLM model for each agent/phase? (GPT-4o for all, or DeepSeek for cheaper/faster tasks?)
+
+**System design:**
 - [ ] How does "Approve & Deploy" execute? (GitHub API PR merge? Direct config push? Terraform apply?)
 - [ ] Agent memory scope: per-incident only, or global learning across all incidents?
-- [ ] Agent handoff mechanism: sequential pipeline, or can agents run in parallel?
-- [ ] Authentication: how does the dashboard authenticate SRE users?
+- [ ] How does SwarmSRE access the target app's logs? (via observability APIs only, or can it also SSH/kubectl?)
+- [ ] How are adapter credentials managed? (Vault, env vars, UI config?)
+
+**Hackathon scope:**
+- [ ] Which adapter(s) to implement first for the demo?
+- [ ] Do we need a real target app to demo against, or fully mock it?
+- [ ] What's the "wow moment" in the demo? (The agent graph? The auto-fix? The speed?)
